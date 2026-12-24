@@ -3,67 +3,139 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ResearchAI — Research with evidence</title>
+  <meta name="theme-color" content="#f5f6fa">
+  <title>ResearchAI — Intelligent Research Workspace</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar" id="sidebar">
-      <a class="brand" href="/" aria-label="ResearchAI home"><span class="brand-mark">R</span><span>Research<span class="brand-ai">AI</span></span></a>
-      <button class="new-research" id="new-session"><span>＋</span> New research</button>
-      <div class="side-label">WORKSPACE</div>
-      <button class="nav-item active" id="research-tab"><span>⌕</span> Research</button>
-      <div class="side-label">RECENT RESEARCH</div>
-      <div class="session-list" id="session-list"></div>
-      <div class="side-label side-label-row"><span>YOUR SOURCES</span><span id="source-count">0</span></div>
-      <div class="source-list" id="source-list"></div>
-      <div class="side-bottom">
-        <button class="nav-item" id="theme-toggle"><span>◐</span> Toggle appearance</button>
-        <div class="connection"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">Connecting to Ollama…</span></div>
-        <div class="model-row"><label for="model-select">Answer model</label><select id="model-select"><option value="llama3.2:latest" {% if default_model == 'llama3.2:latest' %}selected{% endif %}>Llama 3.2</option><option value="qwen2.5:latest" {% if default_model == 'qwen2.5:latest' %}selected{% endif %}>Qwen 2.5</option></select></div>
+    <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+      <a class="brand" href="/" aria-label="ResearchAI dashboard">
+        <span class="brand-mark" aria-hidden="true">R</span>
+        <span>Research<span class="brand-ai">AI</span></span>
+      </a>
+      <button class="new-research" id="new-session"><span aria-hidden="true">＋</span> New research</button>
+      <div class="nav-label">WORKSPACE</div>
+      <nav class="primary-nav">
+        <button class="nav-item active" data-view="dashboard"><span class="nav-icon">⌂</span>Dashboard</button>
+        <button class="nav-item" data-view="chat"><span class="nav-icon">✳</span>AI Research Chat</button>
+        <button class="nav-item" data-view="library"><span class="nav-icon">▤</span>Document Library</button>
+        <button class="nav-item" data-view="history"><span class="nav-icon">◷</span>Research History</button>
+      </nav>
+      <div class="nav-label secondary-label">PREFERENCES</div>
+      <nav class="primary-nav">
+        <button class="nav-item" data-view="settings"><span class="nav-icon">⚙</span>Settings</button>
+        <button class="nav-item" data-view="about"><span class="nav-icon">ⓘ</span>About ResearchAI</button>
+      </nav>
+      <div class="sidebar-recent">
+        <div class="nav-label">RECENT RESEARCH</div>
+        <div class="session-list" id="session-list"></div>
+      </div>
+      <div class="sidebar-bottom">
+        <div class="connection"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">Checking local AI…</span></div>
+        <div class="privacy-note"><span aria-hidden="true">◈</span> Your research stays on this device</div>
       </div>
     </aside>
+    <button class="sidebar-backdrop" id="sidebar-backdrop" aria-label="Close navigation"></button>
+
     <main class="main">
-      <header class="topbar"><button class="mobile-menu" id="mobile-menu" aria-label="Open menu">☰</button><span>Research workspace</span><span class="local-badge"><i></i> Local &amp; private</span></header>
-      <section class="content">
-        <div class="welcome" id="welcome">
-          <div class="eyebrow"><span class="sparkle">✳</span> YOUR PERSONAL RESEARCH DESK</div>
-          <h1>Research smarter.<br><span>Find answers with evidence.</span></h1>
-          <p class="intro">Bring websites into one focused workspace. Ask questions and get grounded answers with source citations.</p>
-          <form class="url-form" id="add-form">
-            <span class="url-icon">↗</span><input type="url" id="url-input" placeholder="Paste a website URL to get started…" required aria-label="Website URL">
-            <button type="submit" id="add-button">Add website <span>→</span></button>
-          </form>
-          <div class="hint"><span class="hint-check">✓</span> Public websites only <span class="hint-separator">·</span> No cloud AI APIs</div>
-          <div class="starter-grid">
-            <div class="starter-title">GET STARTED</div>
-            <button class="starter-card" data-url="https://flask.palletsprojects.com/"><span class="starter-icon purple">⌘</span><span><b>Try an example</b><small>Index the Flask documentation</small></span><span class="card-arrow">↗</span></button>
-            <button class="starter-card" data-question="What are the main concepts in my sources?"><span class="starter-icon blue">✳</span><span><b>Explore key concepts</b><small>Find the important ideas</small></span><span class="card-arrow">→</span></button>
-            <button class="starter-card" data-question="Summarize my indexed sources."><span class="starter-icon amber">▤</span><span><b>Get a summary</b><small>Understand the big picture</small></span><span class="card-arrow">→</span></button>
+      <header class="topbar">
+        <button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button>
+        <div class="topbar-title"><span id="page-title">Dashboard</span><small id="page-subtitle">Your personal research workspace</small></div>
+        <div class="topbar-actions"><span class="local-badge"><i></i> Local &amp; private</span><button class="icon-button" id="theme-toggle" aria-label="Toggle dark theme" title="Toggle theme">◐</button></div>
+      </header>
+
+      <div class="view-container">
+        <section class="view active" id="view-dashboard" aria-labelledby="dashboard-heading">
+          <div class="welcome-row">
+            <div><p class="eyebrow">YOUR PERSONAL RESEARCH DESK</p><h1 id="dashboard-heading">Research, with clarity.</h1><p class="lead">Bring your sources together and find grounded answers, all in one private workspace.</p></div>
+            <button class="button button-primary" data-go="chat"><span>✳</span> Start researching</button>
           </div>
-        </div>
-        <div class="conversation hidden" id="conversation">
-          <div class="indexed-banner" id="indexed-banner"><span class="banner-icon">✓</span><span><b>Sources are ready</b><small>Ask a question to explore what you’ve indexed.</small></span></div>
-          <div class="messages" id="messages"></div>
-          <div class="chat-spacer"></div>
-        </div>
-        <div class="chat-box">
-          <form id="chat-form">
-            <textarea id="question-input" rows="1" placeholder="Ask a question about your sources…" aria-label="Your research question"></textarea>
-            <div class="chat-actions"><span><kbd>Enter</kbd> to send <span class="hint-separator">·</span> <span id="selected-count">All sources</span></span><button id="send-button" type="submit" aria-label="Send question">↑</button></div>
-          </form>
-        </div>
-        <div class="footer-note">AI answers can make mistakes. Check cited sources for context.</div>
-      </section>
+          <div class="stat-grid">
+            <article class="stat-card"><span class="stat-icon violet">▤</span><span class="stat-label">Total documents</span><strong id="stat-documents">—</strong><small>Sources in your library</small></article>
+            <article class="stat-card"><span class="stat-icon green">✓</span><span class="stat-label">Processed</span><strong id="stat-processed">—</strong><small>Ready for retrieval</small></article>
+            <article class="stat-card"><span class="stat-icon blue">✳</span><span class="stat-label">Questions asked</span><strong id="stat-questions">—</strong><small>Across your research</small></article>
+            <article class="stat-card"><span class="stat-icon amber">◷</span><span class="stat-label">AI service</span><strong class="status-value" id="stat-status">Checking</strong><small id="stat-model">Local Ollama</small></article>
+          </div>
+          <div class="dashboard-grid">
+            <section class="surface-card activity-card">
+              <div class="section-heading"><div><p class="eyebrow">PICK UP WHERE YOU LEFT OFF</p><h2>Recent research</h2></div><button class="text-button" data-go="history">View history <span>→</span></button></div>
+              <div class="activity-list" id="dashboard-activity"><div class="empty-state">Your recent research will appear here.</div></div>
+            </section>
+            <section class="surface-card model-card">
+              <p class="eyebrow">YOUR LOCAL AI</p><h2>Private by design.</h2><p>Answers are generated on your device with Ollama. Your research stays in your local workspace.</p>
+              <div class="model-detail"><span>Answer model</span><strong id="dashboard-model">{{ default_model }}</strong></div>
+              <div class="model-detail"><span>Embedding model</span><strong id="dashboard-embedding">nomic-embed-text</strong></div>
+              <button class="button button-secondary" data-go="settings">Manage settings</button>
+            </section>
+          </div>
+          <section class="quick-start">
+            <div><span class="quick-icon">✳</span><div><h2>Ready to explore your sources?</h2><p>Ask a question and ResearchAI will bring the most relevant passages into context.</p></div></div>
+            <button class="button button-primary" data-go="chat">Open research chat <span>→</span></button>
+          </section>
+        </section>
+
+        <section class="view" id="view-chat" aria-labelledby="chat-heading">
+          <div class="view-heading"><div><p class="eyebrow">GROUNDED IN YOUR SOURCES</p><h1 id="chat-heading">AI Research Chat</h1><p class="lead">Ask a question and explore answers with evidence you can verify.</p></div><button class="button button-secondary" id="clear-conversation">Clear conversation</button></div>
+          <div class="chat-layout">
+            <section class="chat-column" aria-label="Research conversation">
+              <div class="chat-empty" id="chat-empty"><span class="chat-empty-mark">✳</span><h2>What would you like to find out?</h2><p>Ask about your indexed sources. Answers are grounded in retrieved passages.</p><div class="suggestion-row"><button class="suggestion" data-question="What are the key ideas in my sources?">Explore key ideas <span>↗</span></button><button class="suggestion" data-question="Summarize my indexed sources.">Summarize my sources <span>↗</span></button></div></div>
+              <div class="messages" id="messages" aria-live="polite"></div>
+              <form class="chat-box" id="chat-form">
+                <textarea id="question-input" rows="1" placeholder="Ask a question about your sources…" aria-label="Your research question"></textarea>
+                <div class="chat-actions"><span><kbd>Enter</kbd> to send <span class="hint-separator">·</span> <span id="selected-count">All sources</span></span><button id="send-button" type="submit" aria-label="Send question">↑</button></div>
+              </form>
+              <p class="disclaimer">AI can make mistakes. Check cited sources for context.</p>
+            </section>
+            <aside class="chat-context">
+              <div class="section-heading"><div><p class="eyebrow">RESEARCH CONTEXT</p><h2>Sources</h2></div><span class="panel-count" id="evidence-count">0</span></div>
+              <p class="context-intro" id="context-intro">Relevant passages for your latest answer will appear here.</p>
+              <div class="evidence-list" id="evidence-list"></div>
+              <div class="context-library"><span>▤</span><p><strong id="context-source-count">0 sources</strong><br>available in your library</p><button class="text-button" data-go="library">Manage <span>→</span></button></div>
+            </aside>
+          </div>
+        </section>
+
+        <section class="view" id="view-library" aria-labelledby="library-heading">
+          <div class="view-heading"><div><p class="eyebrow">YOUR KNOWLEDGE BASE</p><h1 id="library-heading">Document Library</h1><p class="lead">Manage indexed sources and choose which ones to use in chat.</p></div><span class="count-pill"><strong id="library-count">0</strong> sources</span></div>
+          <section class="surface-card import-card">
+            <div class="import-icon">↗</div><div class="import-copy"><h2>Add a website</h2><p>Index a public webpage to make its content available for research.</p></div>
+            <form class="url-form" id="add-form"><label class="sr-only" for="url-input">Public website URL</label><input type="url" id="url-input" placeholder="Paste a public website URL…" required><button class="button button-primary" type="submit" id="add-button">Add source <span>→</span></button></form>
+          </section>
+          <section class="document-upload" id="upload-dropzone" tabindex="0" role="group" aria-label="Choose or drop a PDF, DOCX, or TXT file">
+            <input id="file-input" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" hidden>
+            <span class="upload-icon">⇧</span><div><strong>Drop a document here or browse</strong><p>PDF, DOCX, or TXT · Up to 20 MB · Stored locally</p></div><button class="button button-secondary" type="button" id="browse-files">Choose file</button>
+          </section>
+          <section class="upload-progress hidden" id="upload-progress" role="status" aria-live="polite">
+            <div class="progress-heading"><strong id="upload-filename">Preparing document…</strong><span id="upload-percent">0%</span></div>
+            <progress id="upload-progress-bar" max="100" value="0"></progress><p id="upload-status">Waiting to upload</p>
+          </section>
+          <div class="library-toolbar"><div><h2>Your sources</h2><p>Indexed webpages, ready to search.</p></div><label class="search-box"><span>⌕</span><input id="source-search" type="search" placeholder="Search sources…" aria-label="Search sources"></label></div>
+          <div class="library-list" id="library-list"></div>
+        </section>
+
+        <section class="view" id="view-history" aria-labelledby="history-heading">
+          <div class="view-heading"><div><p class="eyebrow">YOUR WORK, IN ONE PLACE</p><h1 id="history-heading">Research History</h1><p class="lead">Reopen a previous research conversation whenever you need it.</p></div><button class="button button-primary" id="history-new">＋ New research</button></div>
+          <div class="history-list surface-card" id="history-list"></div>
+        </section>
+
+        <section class="view" id="view-settings" aria-labelledby="settings-heading">
+          <div class="view-heading"><div><p class="eyebrow">PERSONALIZE YOUR WORKSPACE</p><h1 id="settings-heading">Settings</h1><p class="lead">Choose how ResearchAI looks and which installed local model answers your questions.</p></div></div>
+          <div class="settings-grid">
+            <section class="surface-card settings-card"><p class="eyebrow">AI MODEL</p><h2>Answer model</h2><p>Choose an Ollama model already installed on this device. Llama 3.2 is the default for faster local responses; ResearchAI will not download models automatically.</p><label class="field-label" for="model-select">Ollama model</label><select class="field-control" id="model-select"><option value="llama3.2:latest" {% if default_model == 'llama3.2:latest' %}selected{% endif %}>Llama 3.2 (recommended)</option><option value="qwen3:4b" {% if default_model == 'qwen3:4b' %}selected{% endif %}>Qwen 3 4B</option><option value="qwen2.5:latest" {% if default_model == 'qwen2.5:latest' %}selected{% endif %}>Qwen 2.5</option></select><p class="field-hint" id="model-hint">Only models installed in Ollama can be selected for chat.</p></section>
+            <section class="surface-card settings-card"><p class="eyebrow">APPEARANCE</p><h2>Theme</h2><p>Choose a comfortable look for your workspace.</p><div class="theme-options"><button class="theme-option" data-theme-choice="light"><span class="theme-preview light-preview">☼</span><span>Light</span></button><button class="theme-option" data-theme-choice="dark"><span class="theme-preview dark-preview">☾</span><span>Dark</span></button></div></section>
+            <section class="surface-card settings-card config-card"><p class="eyebrow">RETRIEVAL CONFIGURATION</p><h2>Indexing and retrieval</h2><p>Chunk settings apply to new sources and document re-indexing. Existing indexes remain intact until you re-index them.</p><div class="config-row"><span>Embedding model</span><strong id="settings-embedding">nomic-embed-text</strong></div><form id="rag-settings-form" class="rag-settings-form"><label class="setting-field"><span>Chunk size</span><span class="input-suffix"><input id="settings-chunk-size" type="number" min="200" max="4000" step="50" required><small>chars</small></span></label><label class="setting-field"><span>Chunk overlap</span><span class="input-suffix"><input id="settings-chunk-overlap" type="number" min="0" max="2000" step="25" required><small>chars</small></span></label><label class="setting-field"><span>Retrieved passages</span><select id="settings-retrieval" class="field-control"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option></select></label><button class="button button-primary" id="save-rag-settings" type="submit">Save retrieval settings</button></form></section>
+          </div>
+        </section>
+
+        <section class="view" id="view-about" aria-labelledby="about-heading">
+          <div class="view-heading"><div><p class="eyebrow">ABOUT THIS WORKSPACE</p><h1 id="about-heading">ResearchAI</h1><p class="lead">Intelligent RAG-Based Research Assistant</p></div></div>
+          <section class="surface-card about-card"><div class="about-mark">R</div><h2>Research with evidence.</h2><p>ResearchAI helps you explore your sources with answers grounded in retrieved passages. Your local-first workspace uses Flask, Ollama, ChromaDB, and SQLite.</p><div class="about-facts"><div><span>AI inference</span><strong>Local Ollama</strong></div><div><span>Vector search</span><strong>ChromaDB</strong></div><div><span>Research history</span><strong>Local SQLite</strong></div></div><p class="about-note">Answers may be incomplete or incorrect. Follow citations back to the original source before relying on a claim.</p></section>
+        </section>
+      </div>
     </main>
-    <aside class="evidence-panel" id="evidence-panel">
-      <div class="panel-heading"><div><span class="panel-eyebrow">RESEARCH CONTEXT</span><h2>Sources</h2></div><span class="panel-count" id="evidence-count">—</span></div>
-      <p class="panel-intro">Evidence retrieved for your latest answer will appear here.</p>
-      <div id="evidence-list" class="evidence-list"></div>
-      <div class="privacy-card"><span>◈</span><div><b>Your research stays local</b><p>Content and conversations are stored on this device.</p></div></div>
-    </aside>
   </div>
-  <div class="toast" id="toast" role="status"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="{{ url_for('static', filename='js/app.js') }}" defer></script>
 </body>
 </html>
