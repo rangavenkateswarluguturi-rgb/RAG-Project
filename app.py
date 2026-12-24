@@ -1,8 +1,10 @@
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import time
@@ -10,14 +12,25 @@ import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Lock, RLock, local
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
-from flask import Flask, Response, jsonify, render_template, request, stream_with_context
+from flask import Flask, Response, jsonify, render_template, request, session, stream_with_context
+from auth_database import (
+    AuthDatabaseUnavailable,
+    ConversationNotFoundError,
+    DuplicateAccountError,
+    auth_store,
+    conversation_store,
+    load_project_environment,
+)
+from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
+
+load_project_environment()
 
 _APP_STARTUP_STARTED = time.perf_counter()
 
@@ -57,7 +70,50 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 app = Flask(__name__)
 app.logger.setLevel("INFO")
-app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+
+
+def _require_persistent_secret_key(value):
+    secret_key = value.strip() if isinstance(value, str) else ""
+    if len(secret_key) < 32:
+        raise RuntimeError(
+            "Set RESEARCHAI_SECRET_KEY to a persistent secret of at least 32 "
+            "characters in the project-root .env file or process environment."
+        )
+    return secret_key
+
+
+configured_secret = _require_persistent_secret_key(
+    os.environ.get("RESEARCHAI_SECRET_KEY")
+)
+configured_host = os.environ.get("HOST", "127.0.0.1")
+cookie_secure = os.environ.get("RESEARCHAI_COOKIE_SECURE", "").lower() in {
+    "1", "true", "yes",
+}
+
+
+def _is_loopback_host(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+app.config.update(
+    SECRET_KEY=configured_secret,
+    MAX_CONTENT_LENGTH=MAX_REQUEST_BYTES,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=cookie_secure,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+)
+_DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32))
+if not _is_loopback_host(configured_host) and (not configured_secret or not cookie_secure):
+    raise RuntimeError(
+        "Non-loopback binding requires RESEARCHAI_SECRET_KEY and "
+        "RESEARCHAI_COOKIE_SECURE=true."
+    )
 vector_client = None
 collection = None
 _vector_init_lock = Lock()
@@ -113,13 +169,17 @@ def init_db():
     with db() as connection:
         connection.executescript(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
                 domain TEXT NOT NULL, chunk_count INTEGER NOT NULL,
                 content_hash TEXT NOT NULL, indexed_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL,
+                owner_user_id TEXT REFERENCES users(id)
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
@@ -131,7 +191,25 @@ def init_db():
                 id TEXT PRIMARY KEY, source_id TEXT NOT NULL, filename TEXT NOT NULL,
                 file_hash TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL,
                 progress INTEGER NOT NULL DEFAULT 0, error TEXT,
-                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                owner_user_id TEXT REFERENCES users(id), session_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS source_owners (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                display_name TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, source_id)
+            );
+            CREATE TABLE IF NOT EXISTS session_sources (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, source_id)
+            );
+            CREATE TABLE IF NOT EXISTS auth_attempts (
+                action TEXT NOT NULL, client_key TEXT NOT NULL,
+                attempted_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
@@ -146,12 +224,41 @@ def init_db():
                 ON sources(indexed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sources_content_hash
                 ON sources(content_hash);
+            CREATE INDEX IF NOT EXISTS idx_source_owners_source
+                ON source_owners(source_id, user_id);
+            CREATE INDEX IF NOT EXISTS idx_session_sources_source
+                ON session_sources(source_id, session_id);
+            CREATE INDEX IF NOT EXISTS idx_auth_attempts_window
+                ON auth_attempts(action, client_key, attempted_at);
             CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_status
                 ON ingestion_jobs(status, updated_at DESC);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_active_ingestion_hash
-                ON ingestion_jobs(file_hash)
-                WHERE status IN ('queued', 'processing');
             """
+        )
+        session_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(sessions)")
+        }
+        if "owner_user_id" not in session_columns:
+            connection.execute(
+                "ALTER TABLE sessions ADD COLUMN owner_user_id TEXT REFERENCES users(id)"
+            )
+        job_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(ingestion_jobs)")
+        }
+        if "owner_user_id" not in job_columns:
+            connection.execute(
+                "ALTER TABLE ingestion_jobs ADD COLUMN owner_user_id TEXT REFERENCES users(id)"
+            )
+        if "session_id" not in job_columns:
+            connection.execute("ALTER TABLE ingestion_jobs ADD COLUMN session_id TEXT")
+        connection.execute("DROP INDEX IF EXISTS idx_active_ingestion_owner_hash")
+        connection.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_active_ingestion_hash
+               ON ingestion_jobs(file_hash)
+               WHERE status IN ('queued', 'processing')"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_owner_created "
+            "ON sessions(owner_user_id, created_at DESC)"
         )
         message_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(messages)")
@@ -168,6 +275,126 @@ def init_db():
                WHERE status IN ('queued', 'processing')""",
             (datetime.now(timezone.utc).isoformat(),),
         )
+
+
+def current_user_id():
+    return session.get("user_id")
+
+
+def _new_csrf_token():
+    token = secrets.token_urlsafe(32)
+    session["_csrf_token"] = token
+    return token
+
+
+def _link_source_owner(connection, user_id, source_id, display_name=None):
+    connection.execute(
+        """INSERT OR IGNORE INTO source_owners
+           (user_id, source_id, display_name, created_at) VALUES (?, ?, ?, ?)""",
+        (user_id, source_id, display_name, datetime.now(timezone.utc).isoformat()),
+    )
+
+
+def _require_owned_session(connection, session_id, user_id):
+    row = connection.execute(
+        "SELECT id FROM sessions WHERE id = ? AND owner_user_id = ?",
+        (session_id, user_id),
+    ).fetchone()
+    if not row:
+        raise AppError("Research session not found.", 404)
+
+
+def _validate_conversation_id(conversation_id):
+    try:
+        canonical_id = str(uuid.UUID(conversation_id))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise AppError("Invalid research conversation ID.", 404) from exc
+    if canonical_id != conversation_id:
+        raise AppError("Invalid research conversation ID.", 404)
+    return canonical_id
+
+
+def normalize_email(value):
+    if not isinstance(value, str) or len(value.strip()) > 254:
+        raise AppError("Enter a valid email address.")
+    email = value.strip()
+    if email.count("@") != 1:
+        raise AppError("Enter a valid email address.")
+    local_part, domain = email.rsplit("@", 1)
+    if (
+        not local_part
+        or len(local_part) > 64
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+        or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+", local_part)
+    ):
+        raise AppError("Enter a valid email address.")
+    try:
+        domain = domain.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise AppError("Enter a valid email address.") from exc
+    labels = domain.split(".")
+    if (
+        len(domain) > 253
+        or len(labels) < 2
+        or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in labels
+        )
+    ):
+        raise AppError("Enter a valid email address.")
+    return f"{local_part.lower()}@{domain}"
+
+
+def _rate_limit(action, scope, limit, window_seconds):
+    secret = str(app.config["SECRET_KEY"]).encode("utf-8")
+    client_key = hmac.new(
+        secret, f"{action}:{scope}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not auth_store.record_auth_attempt(
+        action, client_key, limit, window_seconds
+    ):
+        raise AppError("Too many authentication attempts. Try again later.", 429)
+
+
+def _insert_user_identity(app_user_id):
+    with db() as connection:
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(users)")
+        }
+        if columns != {"id"}:
+            raise AppError(
+                "Run `python migrate_auth.py` before using MySQL authentication.",
+                503,
+            )
+        connection.execute(
+            "INSERT OR IGNORE INTO users (id) VALUES (?)", (app_user_id,)
+        )
+
+
+
+
+
+@app.before_request
+def enforce_api_authentication():
+    if not request.path.startswith("/api/"):
+        return None
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        expected = session.get("_csrf_token", "")
+        supplied = request.headers.get("X-CSRF-Token", "")
+        if not expected or not hmac.compare_digest(expected, supplied):
+            return jsonify({"error": "Your session token expired. Refresh and try again."}), 403
+    public_endpoints = {"auth_state", "register", "login"}
+    if request.endpoint in public_endpoints:
+        return None
+    user_id = current_user_id()
+    if not user_id:
+        return jsonify({"error": "Sign in to access your research workspace."}), 401
+    if not auth_store.get_user_by_id(user_id):
+        session.clear()
+        return jsonify({"error": "Your session is no longer valid. Sign in again."}), 401
+    return None
 
 
 def load_rag_settings():
@@ -585,6 +812,111 @@ def home():
     return render_template("index.html", default_model=DEFAULT_MODEL)
 
 
+@app.get("/api/auth/me")
+def auth_state():
+    user = None
+    user_id = current_user_id()
+    if user_id:
+        row = auth_store.get_user_by_id(user_id)
+        if row:
+            user = {"id": row["id"], "username": row["username"]}
+        else:
+            session.clear()
+    csrf_token = session.get("_csrf_token") or _new_csrf_token()
+    return jsonify({"user": user, "csrf_token": csrf_token})
+
+
+@app.post("/api/auth/register")
+def register():
+    body = request_json()
+    username = body.get("username")
+    password = body.get("password")
+    remote = request.remote_addr or "unknown"
+    _rate_limit("register", remote, 5, 3600)
+    if not isinstance(username, str) or not re.fullmatch(
+        r"[A-Za-z0-9._-]{3,32}", username.strip()
+    ):
+        raise AppError(
+            "Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens."
+        )
+    if not isinstance(password, str) or not 12 <= len(password) <= 1024:
+        raise AppError("Password must be between 12 and 1,024 characters.")
+    email = normalize_email(body.get("email"))
+    normalized_username = username.strip().lower()
+    normalized_email = email
+    user_id = str(uuid.uuid4())
+    try:
+        auth_store.create_user(
+            user_id,
+            normalized_username,
+            normalized_email,
+            generate_password_hash(password),
+        )
+    except DuplicateAccountError as exc:
+        if exc.field == "email":
+            message = "That email address is already registered."
+        elif exc.field == "username":
+            message = "That username is already in use."
+        else:
+            message = "That username or email address is already in use."
+        raise AppError(message, 409) from exc
+    try:
+        _insert_user_identity(user_id)
+    except (AppError, sqlite3.Error):
+        try:
+            auth_store.delete_user(user_id)
+        except AuthDatabaseUnavailable:
+            app.logger.exception(
+                "Failed to remove a MySQL account after SQLite identity creation failed."
+            )
+        raise
+    session.clear()
+    session["user_id"] = user_id
+    session.permanent = True
+    csrf_token = _new_csrf_token()
+    return jsonify({
+        "user": {"id": user_id, "username": normalized_username},
+        "csrf_token": csrf_token,
+    }), 201
+
+
+@app.post("/api/auth/login")
+def login():
+    body = request_json()
+    username = body.get("username")
+    password = body.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise AppError("Enter your username and password.")
+    normalized_username = username.strip().lower()
+    remote = request.remote_addr or "unknown"
+    _rate_limit("login-ip", remote, 40, 900)
+    _rate_limit("login-account", f"{remote}:{normalized_username}", 10, 900)
+    if len(normalized_username) > 32 or len(password) > 1024:
+        raise AppError("Invalid username or password.", 401)
+    user = auth_store.get_user_by_username(normalized_username)
+    password_hash = (
+        user["password_hash"] if user else _DUMMY_PASSWORD_HASH
+    )
+    if not check_password_hash(password_hash, password) or not user:
+        raise AppError("Invalid username or password.", 401)
+    _insert_user_identity(user["id"])
+    session.clear()
+    session["user_id"] = user["id"]
+    session.permanent = True
+    csrf_token = _new_csrf_token()
+    return jsonify({
+        "user": {"id": user["id"], "username": user["username"]},
+        "csrf_token": csrf_token,
+    })
+
+
+@app.post("/api/auth/logout")
+def logout():
+    session.clear()
+    csrf_token = _new_csrf_token()
+    return jsonify({"logged_out": True, "csrf_token": csrf_token})
+
+
 @app.get("/api/health")
 def health():
     models = available_models()
@@ -599,24 +931,24 @@ def health():
 @app.get("/api/dashboard")
 def dashboard():
     settings = current_rag_settings()
+    user_id = current_user_id()
     with db() as connection:
         total_documents = connection.execute(
-            "SELECT COUNT(*) FROM sources"
+            "SELECT COUNT(*) FROM source_owners WHERE user_id = ?", (user_id,)
         ).fetchone()[0]
         processed_documents = connection.execute(
-            "SELECT COUNT(*) FROM sources WHERE chunk_count > 0"
+            """SELECT COUNT(*) FROM source_owners so
+               JOIN sources s ON s.id = so.source_id
+               WHERE so.user_id = ? AND s.chunk_count > 0""",
+            (user_id,),
         ).fetchone()[0]
-        total_questions = connection.execute(
-            "SELECT COUNT(*) FROM messages WHERE role = 'user'"
-        ).fetchone()[0]
-        recent_sessions = connection.execute(
-            "SELECT id, title, created_at FROM sessions ORDER BY created_at DESC LIMIT 5"
-        ).fetchall()
+    total_questions = conversation_store.count_user_questions(user_id)
+    recent_sessions = conversation_store.list_conversations(user_id)[:5]
     return jsonify({
         "total_documents": total_documents,
         "processed_documents": processed_documents,
         "total_questions": total_questions,
-        "recent_sessions": [dict(row) for row in recent_sessions],
+        "recent_sessions": recent_sessions,
         "current_model": DEFAULT_MODEL,
         "embedding_model": EMBED_MODEL,
         **settings,
@@ -672,7 +1004,11 @@ def models():
 def list_sources():
     with db() as connection:
         rows = connection.execute(
-            "SELECT id, url, title, domain, chunk_count, indexed_at FROM sources ORDER BY indexed_at DESC"
+            """SELECT s.id, s.url, COALESCE(so.display_name, s.title) AS title,
+                      s.domain, s.chunk_count, s.indexed_at
+               FROM sources s JOIN source_owners so ON so.source_id = s.id
+               WHERE so.user_id = ? ORDER BY s.indexed_at DESC""",
+            (current_user_id(),),
         ).fetchall()
     sources = []
     for row in rows:
@@ -732,6 +1068,45 @@ def _save_upload(upload, source_id, filename):
     return destination, digest.hexdigest()
 
 
+def _validate_document_file(path, filename):
+    extension = os.path.splitext(filename)[1].lower()
+    if extension == ".pdf":
+        with open(path, "rb") as document_file:
+            signature = document_file.read(1024)
+        if b"%PDF-" not in signature:
+            raise AppError("The uploaded file is not a valid PDF document.", 415)
+    elif extension == ".docx":
+        if not zipfile.is_zipfile(path):
+            raise AppError("The uploaded file is not a valid DOCX document.", 415)
+        try:
+            with zipfile.ZipFile(path) as archive:
+                entries = archive.infolist()
+                names = {entry.filename for entry in entries}
+                if (
+                    "[Content_Types].xml" not in names
+                    or "word/document.xml" not in names
+                    or any(
+                        name.startswith("/") or "\\" in name
+                        or ".." in name.split("/")
+                        for name in names
+                    )
+                ):
+                    raise AppError("The uploaded file is not a valid DOCX document.", 415)
+                if sum(entry.file_size for entry in entries) > MAX_ARCHIVE_BYTES:
+                    raise AppError("The DOCX document expands beyond the supported size.", 413)
+        except (OSError, zipfile.BadZipFile):
+            raise AppError("The uploaded file is not a valid DOCX document.", 415)
+    elif extension == ".txt":
+        with open(path, "rb") as document_file:
+            content = document_file.read(MAX_UPLOAD_BYTES + 1)
+        try:
+            content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise AppError("Text documents must use UTF-8 encoding.", 415)
+        if b"\x00" in content:
+            raise AppError("The uploaded TXT file contains binary data.", 415)
+
+
 def _update_ingestion_job(job_id, status, stage, progress, error=None):
     with db() as connection:
         connection.execute(
@@ -745,7 +1120,10 @@ def _update_ingestion_job(job_id, status, stage, progress, error=None):
         )
 
 
-def _queue_document_job(source_id, filename, file_hash, path, reindex=False):
+def _queue_document_job(
+    source_id, filename, file_hash, path, owner_user_id, session_id=None,
+    reindex=False,
+):
     job_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     try:
@@ -753,27 +1131,30 @@ def _queue_document_job(source_id, filename, file_hash, path, reindex=False):
             with db() as connection:
                 if not reindex:
                     duplicate = connection.execute(
-                        "SELECT title FROM sources WHERE content_hash = ?",
-                        (file_hash,),
+                        """SELECT 1 FROM sources s
+                           JOIN source_owners so ON so.source_id = s.id
+                           WHERE s.content_hash = ? AND s.url LIKE ? LIMIT 1""",
+                        (file_hash, f"{DOCUMENT_URL_PREFIX}%"),
                     ).fetchone()
                     if duplicate:
-                        raise AppError(
-                            f"This document is already indexed as '{duplicate['title']}'.",
-                            409,
-                        )
+                        raise AppError("This document is already indexed.", 409)
                 connection.execute(
                     """INSERT INTO ingestion_jobs
                        (id, source_id, filename, file_hash, status, stage, progress,
-                        created_at, updated_at)
-                       VALUES (?, ?, ?, ?, 'queued', 'queued', 0, ?, ?)""",
-                    (job_id, source_id, filename, file_hash, now, now),
+                        created_at, updated_at, owner_user_id, session_id)
+                       VALUES (?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?)""",
+                    (
+                        job_id, source_id, filename, file_hash, now, now,
+                        owner_user_id, session_id,
+                    ),
                 )
     except sqlite3.IntegrityError:
-        raise AppError("This document is already being processed.", 409)
+        raise AppError("A document with this content is already being processed.", 409)
     try:
         _ingest_executor.submit(
             _process_document_job,
-            job_id, source_id, filename, file_hash, path, reindex,
+            job_id, source_id, filename, file_hash, path, owner_user_id,
+            session_id, reindex,
         )
     except RuntimeError as exc:
         _update_ingestion_job(
@@ -783,7 +1164,10 @@ def _queue_document_job(source_id, filename, file_hash, path, reindex=False):
     return job_id
 
 
-def _process_document_job(job_id, source_id, filename, file_hash, path, reindex):
+def _process_document_job(
+    job_id, source_id, filename, file_hash, path, owner_user_id,
+    session_id, reindex,
+):
     started_at = time.perf_counter()
     vector_store = None
     vector_written = False
@@ -856,6 +1240,13 @@ def _process_document_job(job_id, source_id, filename, file_hash, path, reindex)
                        VALUES (?, ?, ?, 'Local document', ?, ?, ?)""",
                     (source_id, url, filename, len(chunks), file_hash, now),
                 )
+                _link_source_owner(connection, owner_user_id, source_id, filename)
+                if session_id:
+                    connection.execute(
+                        """INSERT OR IGNORE INTO session_sources
+                           (session_id, source_id, created_at) VALUES (?, ?, ?)""",
+                        (session_id, source_id, now),
+                    )
             connection.execute(
                 """UPDATE ingestion_jobs
                    SET status = 'completed', stage = 'completed', progress = 100,
@@ -908,10 +1299,51 @@ def upload_document():
     extension = os.path.splitext(filename)[1].lower()
     if extension not in ALLOWED_DOCUMENT_EXTENSIONS:
         raise AppError("Supported document formats are PDF, DOCX, and TXT.", 415)
+    session_id = request.form.get("session_id") or None
+    user_id = current_user_id()
+    if session_id:
+        session_id = _validate_conversation_id(session_id)
+        if not conversation_store.get_conversation(session_id, user_id):
+            raise AppError("Research conversation not found.", 404)
+        with db() as connection:
+            _require_owned_session(connection, session_id, user_id)
     source_id = str(uuid.uuid4())
     path, file_hash = _save_upload(upload, source_id, filename)
     try:
-        job_id = _queue_document_job(source_id, filename, file_hash, path)
+        _validate_document_file(path, filename)
+        with db() as connection:
+            duplicate = connection.execute(
+                """SELECT s.id, s.title FROM sources s
+                   JOIN source_owners so ON so.source_id = s.id
+                   WHERE s.content_hash = ? AND s.url LIKE ? LIMIT 1""",
+                (file_hash, f"{DOCUMENT_URL_PREFIX}%"),
+            ).fetchone()
+            if duplicate:
+                if not session_id:
+                    raise AppError("This document is already indexed.", 409)
+                _link_source_owner(connection, user_id, duplicate["id"], filename)
+                if session_id:
+                    connection.execute(
+                        """INSERT OR IGNORE INTO session_sources
+                           (session_id, source_id, created_at) VALUES (?, ?, ?)""",
+                        (
+                            session_id,
+                            duplicate["id"],
+                            datetime.now(timezone.utc).isoformat(),
+                        ),
+                    )
+        if duplicate:
+            _remove_upload(path)
+            return jsonify({
+                "job_id": None,
+                "source_id": duplicate["id"],
+                "filename": filename,
+                "duplicate": True,
+                "status": "completed",
+            })
+        job_id = _queue_document_job(
+            source_id, filename, file_hash, path, user_id, session_id=session_id
+        )
     except Exception:
         _remove_upload(path)
         raise
@@ -924,8 +1356,8 @@ def ingestion_job(job_id):
         row = connection.execute(
             """SELECT id, source_id, filename, status, stage, progress, error,
                       created_at, updated_at
-               FROM ingestion_jobs WHERE id = ?""",
-            (job_id,),
+               FROM ingestion_jobs WHERE id = ? AND owner_user_id = ?""",
+            (job_id, current_user_id()),
         ).fetchone()
     if not row:
         raise AppError("Document processing job not found.", 404)
@@ -938,8 +1370,9 @@ def active_ingestion_jobs():
         rows = connection.execute(
             """SELECT id, source_id, filename, status, stage, progress, error
                FROM ingestion_jobs
-               WHERE status IN ('queued', 'processing')
-               ORDER BY created_at DESC LIMIT 10"""
+               WHERE owner_user_id = ? AND status IN ('queued', 'processing')
+               ORDER BY created_at DESC LIMIT 10""",
+            (current_user_id(),),
         ).fetchall()
     return jsonify([dict(row) for row in rows])
 
@@ -949,7 +1382,10 @@ def reindex_source(source_id):
     with _ingestion_lock:
         with db() as connection:
             source = connection.execute(
-                "SELECT id, url, title FROM sources WHERE id = ?", (source_id,)
+                """SELECT s.id, s.url, s.title FROM sources s
+                   JOIN source_owners so ON so.source_id = s.id
+                   WHERE s.id = ? AND so.user_id = ?""",
+                (source_id, current_user_id()),
             ).fetchone()
         if not source:
             raise AppError("Source not found.", 404)
@@ -960,19 +1396,20 @@ def reindex_source(source_id):
             raise AppError("The stored document file is missing; upload it again.", 410)
         if os.path.getsize(path) > MAX_UPLOAD_BYTES:
             raise AppError("The stored document exceeds the 20 MB file size limit.", 413)
+        _validate_document_file(path, source["title"])
         file_hash = _file_hash(path)
         with db() as connection:
             duplicate = connection.execute(
-                "SELECT title FROM sources WHERE content_hash = ? AND id != ?",
-                (file_hash, source_id),
+                """SELECT 1 FROM sources s
+                   JOIN source_owners so ON so.source_id = s.id
+                   WHERE s.content_hash = ? AND s.id != ? AND s.url LIKE ?""",
+                (file_hash, source_id, f"{DOCUMENT_URL_PREFIX}%"),
             ).fetchone()
         if duplicate:
-            raise AppError(
-                f"This document content is already indexed as '{duplicate['title']}'.",
-                409,
-            )
+            raise AppError("This document content is already indexed.", 409)
         job_id = _queue_document_job(
-            source["id"], source["title"], file_hash, path, reindex=True
+            source["id"], source["title"], file_hash, path, current_user_id(),
+            reindex=True,
         )
         return jsonify({
             "job_id": job_id, "source_id": source_id, "filename": source["title"]
@@ -1004,10 +1441,10 @@ def add_source():
     content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     with db() as connection:
         duplicate = connection.execute(
-            "SELECT title FROM sources WHERE content_hash = ?", (content_hash,)
+            "SELECT 1 FROM sources WHERE content_hash = ?", (content_hash,)
         ).fetchone()
     if duplicate:
-        raise AppError(f"This content is already indexed as '{duplicate['title']}'.", 409)
+        raise AppError("This webpage content is already indexed.", 409)
     vectors = embeddings(chunks)
     source_id = str(uuid.uuid4())
     ids = [f"{source_id}:{index}" for index in range(len(chunks))]
@@ -1027,6 +1464,7 @@ def add_source():
                 (source_id, final_url, title, urlsplit(final_url).hostname, len(chunks),
                  content_hash, datetime.now(timezone.utc).isoformat()),
             )
+            _link_source_owner(connection, current_user_id(), source_id, title)
     except sqlite3.IntegrityError:
         vector_store.delete(where={"source_id": source_id})
         raise AppError("This website is already indexed.", 409)
@@ -1042,21 +1480,39 @@ def delete_source(source_id):
         stored_path = None
         with db() as connection:
             source = connection.execute(
-                "SELECT id, url, title FROM sources WHERE id = ?", (source_id,)
+                """SELECT s.id, s.url, s.title FROM sources s
+                   JOIN source_owners so ON so.source_id = s.id
+                   WHERE s.id = ? AND so.user_id = ?""",
+                (source_id, current_user_id()),
             ).fetchone()
             if not source:
                 raise AppError("Source not found.", 404)
             active_job = connection.execute(
                 """SELECT 1 FROM ingestion_jobs
-                   WHERE source_id = ? AND status IN ('queued', 'processing') LIMIT 1""",
-                (source_id,),
+                   WHERE source_id = ? AND owner_user_id = ?
+                     AND status IN ('queued', 'processing') LIMIT 1""",
+                (source_id, current_user_id()),
             ).fetchone()
             if active_job:
                 raise AppError("Wait for document processing to finish before deleting it.", 409)
-            if source["url"].startswith(DOCUMENT_URL_PREFIX):
-                stored_path = _upload_path(source["id"], source["title"])
-            get_collection().delete(where={"source_id": source_id})
-            connection.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+            connection.execute(
+                "DELETE FROM source_owners WHERE user_id = ? AND source_id = ?",
+                (current_user_id(), source_id),
+            )
+            connection.execute(
+                """DELETE FROM session_sources WHERE source_id = ? AND session_id IN
+                   (SELECT id FROM sessions WHERE owner_user_id = ?)""",
+                (source_id, current_user_id()),
+            )
+            remaining_owners = connection.execute(
+                "SELECT 1 FROM source_owners WHERE source_id = ? LIMIT 1",
+                (source_id,),
+            ).fetchone()
+            if not remaining_owners:
+                if source["url"].startswith(DOCUMENT_URL_PREFIX):
+                    stored_path = _upload_path(source["id"], source["title"])
+                get_collection().delete(where={"source_id": source_id})
+                connection.execute("DELETE FROM sources WHERE id = ?", (source_id,))
         if stored_path:
             try:
                 os.remove(stored_path)
@@ -1071,61 +1527,121 @@ def delete_source(source_id):
         return jsonify({"deleted": True})
 
 
-def get_or_create_session(session_id=None):
+def _ensure_session_anchor(conversation):
     with db() as connection:
-        if session_id:
-            row = connection.execute("SELECT id FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if row:
-                return session_id
-        session_id = str(uuid.uuid4())
+        row = connection.execute(
+            "SELECT owner_user_id FROM sessions WHERE id = ?",
+            (conversation["id"],),
+        ).fetchone()
+        if row:
+            if row["owner_user_id"] != conversation["app_user_id"]:
+                raise AppError("Research conversation not found.", 404)
+            return
+        created_at = conversation["created_at"]
+        if isinstance(created_at, datetime):
+            created_at = created_at.replace(tzinfo=timezone.utc).isoformat()
         connection.execute(
-            "INSERT INTO sessions (id, title, created_at) VALUES (?, ?, ?)",
-            (session_id, "New research", datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO sessions (id, title, created_at, owner_user_id) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                conversation["id"],
+                conversation["title"],
+                str(created_at),
+                conversation["app_user_id"],
+            ),
         )
+
+
+def get_or_create_session(session_id=None, owner_user_id=None):
+    if not owner_user_id:
+        raise AppError("Sign in to access research conversations.", 401)
+    if session_id:
+        session_id = _validate_conversation_id(session_id)
+        conversation = conversation_store.get_conversation(
+            session_id, owner_user_id
+        )
+        if not conversation:
+            raise AppError("Research conversation not found.", 404)
+        _ensure_session_anchor(conversation)
+        return session_id
+
+    session_id = str(uuid.uuid4())
+    conversation = conversation_store.create_conversation(
+        session_id, owner_user_id
+    )
+    try:
+        _ensure_session_anchor(conversation)
+    except (AppError, sqlite3.Error):
+        try:
+            conversation_store.delete_conversation(session_id, owner_user_id)
+        except AuthDatabaseUnavailable:
+            app.logger.exception(
+                "Could not roll back a conversation after SQLite anchor creation failed."
+            )
+        raise
     return session_id
 
 
 @app.get("/api/sessions")
 def list_sessions():
-    with db() as connection:
-        rows = connection.execute(
-            "SELECT id, title, created_at FROM sessions ORDER BY created_at DESC"
-        ).fetchall()
-    return jsonify([dict(row) for row in rows])
+    return jsonify(conversation_store.list_conversations(current_user_id()))
 
 
 @app.post("/api/sessions")
 def create_session():
-    session_id = get_or_create_session()
+    session_id = get_or_create_session(owner_user_id=current_user_id())
     return jsonify({"id": session_id, "title": "New research"}), 201
 
 
 @app.get("/api/sessions/<session_id>")
 def session_history(session_id):
+    session_id = _validate_conversation_id(session_id)
+    user_id = current_user_id()
+    conversation = conversation_store.get_conversation(session_id, user_id)
+    if not conversation:
+        raise AppError("Research conversation not found.", 404)
+    messages = conversation_store.get_messages(session_id, user_id)
     with db() as connection:
-        session = connection.execute(
-            "SELECT id, title, created_at FROM sessions WHERE id = ?", (session_id,)
-        ).fetchone()
-        if not session:
-            raise AppError("Research session not found.", 404)
-        messages = connection.execute(
-            "SELECT role, content, sources, created_at FROM messages WHERE session_id = ? ORDER BY id",
-            (session_id,),
+        attachments = connection.execute(
+            """SELECT s.id, s.url, COALESCE(so.display_name, s.title) AS title,
+                      s.chunk_count
+               FROM session_sources ss
+               JOIN sources s ON s.id = ss.source_id
+               JOIN source_owners so ON so.source_id = s.id
+               WHERE ss.session_id = ? AND so.user_id = ?
+               ORDER BY ss.created_at""",
+            (session_id, current_user_id()),
         ).fetchall()
-    result = []
-    for item in messages:
-        message = dict(item)
-        message["sources"] = json.loads(message["sources"])
-        result.append(message)
-    return jsonify({"session": dict(session), "messages": result})
+    return jsonify({
+        "session": {
+            key: conversation[key]
+            for key in ("id", "title", "created_at", "updated_at")
+        },
+        "messages": messages,
+        "attachments": [dict(row) for row in attachments],
+    })
 
 
 @app.delete("/api/sessions/<session_id>")
 def delete_session(session_id):
+    session_id = _validate_conversation_id(session_id)
+    user_id = current_user_id()
     with db() as connection:
-        cursor = connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        if cursor.rowcount == 0:
-            raise AppError("Research session not found.", 404)
+        active_job = connection.execute(
+            """SELECT 1 FROM ingestion_jobs
+               WHERE session_id = ? AND owner_user_id = ?
+                 AND status IN ('queued', 'processing') LIMIT 1""",
+            (session_id, user_id),
+        ).fetchone()
+        if active_job:
+            raise AppError("Wait for attached document processing to finish before deleting this conversation.", 409)
+    if not conversation_store.delete_conversation(session_id, user_id):
+        raise AppError("Research conversation not found.", 404)
+    with db() as connection:
+        connection.execute(
+            "DELETE FROM sessions WHERE id = ? AND owner_user_id = ?",
+            (session_id, user_id),
+        )
     return jsonify({"deleted": True})
 
 
@@ -1237,22 +1753,13 @@ def ollama_stream(payload):
     )
 
 
-def _save_chat(session_id, question, answer, sources):
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as connection:
-        connection.execute(
-            "INSERT INTO messages (session_id, role, content, created_at) VALUES (?, 'user', ?, ?)",
-            (session_id, question, now),
+def _save_chat(session_id, user_id, question, answer, sources):
+    try:
+        conversation_store.save_exchange(
+            session_id, user_id, question, answer, sources
         )
-        connection.execute(
-            """INSERT INTO messages (session_id, role, content, sources, created_at)
-               VALUES (?, 'assistant', ?, ?, ?)""",
-            (session_id, answer, json.dumps(sources), now),
-        )
-        connection.execute(
-            "UPDATE sessions SET title = ? WHERE id = ? AND title = 'New research'",
-            (question[:60], session_id),
-        )
+    except ConversationNotFoundError as exc:
+        raise AppError("Research conversation not found.", 404) from exc
 
 
 def _chat_stream_events(session_id, question, sources, payload):
@@ -1260,7 +1767,7 @@ def _chat_stream_events(session_id, question, sources, payload):
     yield f"event: sources\ndata: {json.dumps({'sources': sources}, ensure_ascii=False)}\n\n"
     try:
         if payload is None:
-            answer = "There are no indexed sources matching this question yet. Add a webpage or document first."
+            answer = "I could not find supporting passages in your available sources. Add or attach a document, or ask about indexed content."
             yield f"event: token\ndata: {json.dumps({'text': answer}, ensure_ascii=False)}\n\n"
         else:
             answer_parts = []
@@ -1277,7 +1784,7 @@ def _chat_stream_events(session_id, question, sources, payload):
             answer = sanitize_citations("".join(answer_parts), sources).strip()
             if not answer:
                 raise AppError("Ollama returned an empty answer.", 503)
-        _save_chat(session_id, question, answer, sources)
+        _save_chat(session_id, current_user_id(), question, answer, sources)
         yield (
             "event: done\ndata: "
             + json.dumps(
@@ -1318,34 +1825,85 @@ def chat():
     session_id = body.get("session_id")
     if session_id is not None and not isinstance(session_id, str):
         raise AppError("The session_id must be a string.")
-    session_id = get_or_create_session(session_id)
+    session_id = get_or_create_session(session_id, current_user_id())
     source_ids = body.get("source_ids")
     if source_ids is not None and (
         not isinstance(source_ids, list) or len(source_ids) > 100
         or any(not isinstance(source_id, str) for source_id in source_ids)
     ):
         raise AppError("source_ids must be a list of at most 100 source ID strings.")
-    where = {"source_id": {"$in": source_ids}} if source_ids else None
-    query_vector = embeddings([question.strip()])[0]
-    retrieval_started = time.perf_counter()
+    with db() as connection:
+        owned_rows = connection.execute(
+            """SELECT so.source_id, COALESCE(so.display_name, s.title) AS title
+               FROM source_owners so JOIN sources s ON s.id = so.source_id
+               WHERE so.user_id = ?""",
+            (current_user_id(),),
+        ).fetchall()
+        attachment_rows = connection.execute(
+            """SELECT ss.source_id FROM session_sources ss
+               JOIN source_owners so ON so.source_id = ss.source_id
+               WHERE ss.session_id = ? AND so.user_id = ?""",
+            (session_id, current_user_id()),
+        ).fetchall()
+    owned_titles = {row["source_id"]: row["title"] for row in owned_rows}
+    owned_source_ids = list(owned_titles)
+    attached_source_ids = [row["source_id"] for row in attachment_rows]
+    requested_source_ids = list(dict.fromkeys(source_ids or []))
+    if any(source_id not in owned_titles for source_id in requested_source_ids):
+        raise AppError("One or more selected sources are not available.", 404)
+    if attached_source_ids:
+        retrieval_source_ids = list(dict.fromkeys(
+            attached_source_ids + requested_source_ids
+        ))
+    elif requested_source_ids:
+        retrieval_source_ids = requested_source_ids
+    else:
+        retrieval_source_ids = owned_source_ids
+
     retrieval_count = current_rag_settings()["retrieval_count"]
-    result = get_collection().query(
-        query_embeddings=[query_vector], n_results=retrieval_count, where=where,
-        include=["documents", "metadatas", "distances"],
-    )
-    app.logger.info(
-        "Vector retrieval completed in %.1f ms (%s passages)",
-        (time.perf_counter() - retrieval_started) * 1000,
-        len(result["documents"][0]),
-    )
     retrieved = []
-    for index, (text, metadata, distance) in enumerate(zip(
-        result["documents"][0], result["metadatas"][0], result["distances"][0]
-    ), 1):
-        retrieved.append({
-            "citation": f"S{index}", "text": text, "title": metadata["title"],
-            "url": metadata["url"], "distance": distance,
-        })
+    if retrieval_source_ids:
+        retrieval_started = time.perf_counter()
+        query_vector = embeddings([question.strip()])[0]
+
+        def query_sources(scoped_source_ids, count):
+            result = get_collection().query(
+                query_embeddings=[query_vector],
+                n_results=count,
+                where={"source_id": {"$in": scoped_source_ids}},
+                include=["documents", "metadatas", "distances"],
+            )
+            return list(zip(
+                result["documents"][0],
+                result["metadatas"][0],
+                result["distances"][0],
+            ))
+
+        if attached_source_ids:
+            passages = query_sources(attached_source_ids, retrieval_count)
+            additional_source_ids = [
+                source_id for source_id in requested_source_ids
+                if source_id not in attached_source_ids
+            ]
+            remaining_count = retrieval_count - len(passages)
+            if additional_source_ids and remaining_count > 0:
+                passages.extend(query_sources(additional_source_ids, remaining_count))
+        else:
+            passages = query_sources(retrieval_source_ids, retrieval_count)
+        app.logger.info(
+            "Vector retrieval completed in %.1f ms (%s passages)",
+            (time.perf_counter() - retrieval_started) * 1000,
+            len(passages),
+        )
+        for index, (text, metadata, distance) in enumerate(passages, 1):
+            source_id = metadata.get("source_id")
+            retrieved.append({
+                "citation": f"S{index}",
+                "text": text,
+                "title": owned_titles.get(source_id, metadata["title"]),
+                "url": metadata["url"],
+                "distance": distance,
+            })
     payload = None
     if retrieved:
         context = "\n\n".join(
@@ -1378,7 +1936,7 @@ def chat():
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     if payload is None:
-        answer = "There are no indexed sources matching this question yet. Add a webpage or document first."
+        answer = "I could not find supporting passages in your available sources. Add or attach a document, or ask about indexed content."
     else:
         response = ollama_post(
             "/api/chat", ollama_chat_payload(payload, stream=False)
@@ -1389,7 +1947,7 @@ def chat():
         if model == "qwen3:4b":
             answer = strip_qwen3_thinking(answer)
         answer = sanitize_citations(answer, retrieved)
-    _save_chat(session_id, question.strip(), answer, retrieved)
+    _save_chat(session_id, current_user_id(), question.strip(), answer, retrieved)
     app.logger.info(
         "Research response completed in %.1f ms",
         (time.perf_counter() - request_started) * 1000,
@@ -1400,6 +1958,12 @@ def chat():
 @app.errorhandler(AppError)
 def handle_app_error(error):
     return error_response(error)
+
+
+@app.errorhandler(AuthDatabaseUnavailable)
+def handle_auth_database_unavailable(error):
+    app.logger.error("MySQL authentication database operation failed: %s", error)
+    return jsonify({"error": "Authentication service is temporarily unavailable."}), 503
 
 
 @app.errorhandler(413)
@@ -1414,4 +1978,8 @@ def handle_internal_error(error):
 
 
 if __name__ == "__main__":
-    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")), debug=False)
+    if not _is_loopback_host(configured_host):
+        raise RuntimeError(
+            "Do not expose Flask's development server; deploy behind an HTTPS production WSGI server."
+        )
+    app.run(host=configured_host, port=int(os.environ.get("PORT", "5000")), debug=False)

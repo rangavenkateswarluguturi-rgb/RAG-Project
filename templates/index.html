@@ -8,13 +8,38 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
 <body>
-  <div class="app-shell">
+  <section class="auth-screen" id="auth-screen" aria-labelledby="auth-heading">
+    <div class="auth-card">
+      <a class="brand auth-brand" href="/" aria-label="ResearchAI home">
+        <span class="brand-mark" aria-hidden="true">R</span>
+        <span>Research<span class="brand-ai">AI</span></span>
+      </a>
+      <p class="eyebrow">YOUR PRIVATE RESEARCH WORKSPACE</p>
+      <h1 id="auth-heading">Welcome back</h1>
+      <p class="auth-copy" id="auth-copy">Sign in to continue to your research.</p>
+      <form id="auth-form">
+        <label class="field-label" for="auth-username">Username</label>
+        <input class="field-control" id="auth-username" name="username" autocomplete="username" minlength="3" maxlength="32" required>
+        <div id="auth-email-field" hidden>
+          <label class="field-label" for="auth-email">Email</label>
+          <input class="field-control" id="auth-email" name="email" type="email" autocomplete="email" maxlength="254">
+        </div>
+        <label class="field-label" for="auth-password">Password</label>
+        <input class="field-control" id="auth-password" name="password" type="password" autocomplete="current-password" required>
+        <p class="auth-error" id="auth-error" role="alert"></p>
+        <button class="button button-primary auth-submit" id="auth-submit" type="submit">Sign in</button>
+      </form>
+      <p class="auth-switch"><span id="auth-switch-copy">New to ResearchAI?</span> <button class="text-button" id="auth-toggle" type="button">Create an account</button></p>
+      <p class="auth-privacy">Account credentials are stored in MySQL. Unassigned research records remain private.</p>
+    </div>
+  </section>
+  <div class="app-shell" id="app-shell" hidden>
     <aside class="sidebar" id="sidebar" aria-label="Main navigation">
       <a class="brand" href="/" aria-label="ResearchAI dashboard">
         <span class="brand-mark" aria-hidden="true">R</span>
         <span>Research<span class="brand-ai">AI</span></span>
       </a>
-      <button class="new-research" id="new-session"><span aria-hidden="true">＋</span> New research</button>
+      <button class="new-research" id="new-session"><span aria-hidden="true">＋</span> New Chat</button>
       <div class="nav-label">WORKSPACE</div>
       <nav class="primary-nav">
         <button class="nav-item active" data-view="dashboard"><span class="nav-icon">⌂</span>Dashboard</button>
@@ -42,7 +67,7 @@
       <header class="topbar">
         <button class="mobile-menu" id="mobile-menu" aria-label="Open navigation">☰</button>
         <div class="topbar-title"><span id="page-title">Dashboard</span><small id="page-subtitle">Your personal research workspace</small></div>
-        <div class="topbar-actions"><span class="local-badge"><i></i> Local &amp; private</span><button class="icon-button" id="theme-toggle" aria-label="Toggle dark theme" title="Toggle theme">◐</button></div>
+        <div class="topbar-actions"><span class="local-badge"><i></i> Local &amp; private</span><span class="user-label" id="user-name"></span><button class="icon-button" id="logout-button" aria-label="Sign out" title="Sign out">↪</button><button class="icon-button" id="theme-toggle" aria-label="Toggle dark theme" title="Toggle theme">◐</button></div>
       </header>
 
       <div class="view-container">
@@ -83,7 +108,9 @@
               <div class="messages" id="messages" aria-live="polite"></div>
               <form class="chat-box" id="chat-form">
                 <textarea id="question-input" rows="1" placeholder="Ask a question about your sources…" aria-label="Your research question"></textarea>
-                <div class="chat-actions"><span><kbd>Enter</kbd> to send <span class="hint-separator">·</span> <span id="selected-count">All sources</span></span><button id="send-button" type="submit" aria-label="Send question">↑</button></div>
+                <div class="attachment-list" id="attachment-list" aria-live="polite"></div>
+                <div class="chat-actions"><span><kbd>Enter</kbd> to send <span class="hint-separator">·</span> <span id="selected-count">All sources</span></span><span class="chat-action-buttons"><input id="attachment-input" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" multiple hidden><button class="attach-button" id="attach-button" type="button" aria-label="Attach documents" title="Attach PDF, DOCX, or TXT">📎</button><button id="send-button" type="submit" aria-label="Send question">↑</button></span></div>
+                <p class="attachment-status" id="attachment-status" role="status" aria-live="polite"></p>
               </form>
               <p class="disclaimer">AI can make mistakes. Check cited sources for context.</p>
             </section>
@@ -115,7 +142,7 @@
         </section>
 
         <section class="view" id="view-history" aria-labelledby="history-heading">
-          <div class="view-heading"><div><p class="eyebrow">YOUR WORK, IN ONE PLACE</p><h1 id="history-heading">Research History</h1><p class="lead">Reopen a previous research conversation whenever you need it.</p></div><button class="button button-primary" id="history-new">＋ New research</button></div>
+          <div class="view-heading"><div><p class="eyebrow">YOUR WORK, IN ONE PLACE</p><h1 id="history-heading">Research History</h1><p class="lead">Reopen a previous research conversation whenever you need it.</p></div><button class="button button-primary" id="history-new">＋ New Chat</button></div>
           <div class="history-list surface-card" id="history-list"></div>
         </section>
 
@@ -130,7 +157,7 @@
 
         <section class="view" id="view-about" aria-labelledby="about-heading">
           <div class="view-heading"><div><p class="eyebrow">ABOUT THIS WORKSPACE</p><h1 id="about-heading">ResearchAI</h1><p class="lead">Intelligent RAG-Based Research Assistant</p></div></div>
-          <section class="surface-card about-card"><div class="about-mark">R</div><h2>Research with evidence.</h2><p>ResearchAI helps you explore your sources with answers grounded in retrieved passages. Your local-first workspace uses Flask, Ollama, ChromaDB, and SQLite.</p><div class="about-facts"><div><span>AI inference</span><strong>Local Ollama</strong></div><div><span>Vector search</span><strong>ChromaDB</strong></div><div><span>Research history</span><strong>Local SQLite</strong></div></div><p class="about-note">Answers may be incomplete or incorrect. Follow citations back to the original source before relying on a claim.</p></section>
+          <section class="surface-card about-card"><div class="about-mark">R</div><h2>Research with evidence.</h2><p>ResearchAI helps you explore your sources with answers grounded in retrieved passages. Your workspace uses Flask, Ollama, and ChromaDB, with MySQL for account credentials and SQLite for research history.</p><div class="about-facts"><div><span>AI inference</span><strong>Local Ollama</strong></div><div><span>Vector search</span><strong>ChromaDB</strong></div><div><span>Research history</span><strong>Local SQLite</strong></div></div><p class="about-note">Answers may be incomplete or incorrect. Follow citations back to the original source before relying on a claim.</p></section>
         </section>
       </div>
     </main>

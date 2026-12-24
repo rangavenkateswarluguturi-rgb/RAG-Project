@@ -2,5 +2,7 @@
 __pycache__/
 *.py[cod]
 .env
+.env.*
+!.env.example
 data/*
 !data/.gitkeep

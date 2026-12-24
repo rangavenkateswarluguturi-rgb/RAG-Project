@@ -13,6 +13,11 @@ let activeSession = null;
 let toastTimer;
 let allSources = [];
 let uploadInProgress = false;
+let csrfToken = "";
+let currentUser = null;
+let authMode = "login";
+let pendingAttachments = [];
+let currentAttachments = [];
 
 function notify(message, error = false) {
   const toast = $("#toast");
@@ -23,14 +28,137 @@ function notify(message, error = false) {
 }
 
 async function api(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
   const response = await fetch(path, {
     ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
 }
+
+function updateAuthMode() {
+  const creating = authMode === "register";
+  $("#auth-heading").textContent = creating ? "Create your account" : "Welcome back";
+  $("#auth-copy").textContent = creating
+    ? "Create a private workspace with your username, email, and password."
+    : "Sign in to continue to your research.";
+  $("#auth-email-field").hidden = !creating;
+  $("#auth-email").required = creating;
+  $("#auth-email").autocomplete = creating ? "email" : "off";
+  $("#auth-submit").textContent = creating ? "Create account" : "Sign in";
+  $("#auth-switch-copy").textContent = creating ? "Already have an account?" : "New to ResearchAI?";
+  $("#auth-toggle").textContent = creating ? "Sign in" : "Create an account";
+  $("#auth-password").autocomplete = creating ? "new-password" : "current-password";
+  $("#auth-password").minLength = creating ? 12 : 0;
+  $("#auth-error").textContent = "";
+}
+
+async function showWorkspace(user) {
+  clearUserWorkspaceState();
+  currentUser = user;
+  $("#user-name").textContent = user.username;
+  $("#auth-screen").hidden = true;
+  $("#app-shell").hidden = false;
+  try {
+    await Promise.all([
+      loadSources(), loadSessions(), loadDashboard(), loadHealth(), resumeActiveDocumentJob(),
+    ]);
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function clearUserWorkspaceState() {
+  activeSession = null;
+  allSources = [];
+  selectedSources.clear();
+  pendingAttachments = [];
+  currentAttachments = [];
+  $("#messages").replaceChildren();
+  $("#chat-empty").classList.remove("hidden");
+  $("#question-input").value = "";
+  $("#attachment-status").textContent = "";
+  $("#attachment-status").classList.remove("progress-error");
+  $("#session-list").replaceChildren();
+  $("#history-list").replaceChildren();
+  $("#library-list").replaceChildren();
+  $("#dashboard-activity").replaceChildren();
+  $("#user-name").textContent = "";
+  $("#stat-documents").textContent = "—";
+  $("#stat-processed").textContent = "—";
+  $("#stat-questions").textContent = "—";
+  $("#context-source-count").textContent = "0 sources";
+  renderAttachmentList();
+  renderEvidence([]);
+}
+
+async function initializeAuthentication() {
+  try {
+    const response = await fetch("/api/auth/me");
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not load the sign-in page.");
+    csrfToken = data.csrf_token;
+    if (data.user) await showWorkspace(data.user);
+    else $("#auth-screen").hidden = false;
+  } catch (error) {
+    $("#auth-error").textContent = error.message;
+    $("#auth-screen").hidden = false;
+  }
+}
+
+$("#auth-toggle").addEventListener("click", () => {
+  authMode = authMode === "login" ? "register" : "login";
+  updateAuthMode();
+});
+$("#auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = $("#auth-submit");
+  submit.disabled = true;
+  $("#auth-error").textContent = "";
+  try {
+    const endpoint = authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+    const credentials = {
+      username: $("#auth-username").value,
+      password: $("#auth-password").value,
+    };
+    if (authMode === "register") credentials.email = $("#auth-email").value;
+    const result = await api(endpoint, {
+      method: "POST",
+      body: JSON.stringify(credentials),
+    });
+    csrfToken = result.csrf_token;
+    $("#auth-password").value = "";
+    $("#auth-email").value = "";
+    await showWorkspace(result.user);
+  } catch (error) {
+    $("#auth-error").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+$("#logout-button").addEventListener("click", async () => {
+  try {
+    const result = await api("/api/auth/logout", { method: "POST", body: "{}" });
+    csrfToken = result.csrf_token;
+    currentUser = null;
+    clearUserWorkspaceState();
+    $("#app-shell").hidden = true;
+    $("#auth-screen").hidden = false;
+    $("#auth-username").value = "";
+    $("#auth-password").value = "";
+    $("#auth-email").value = "";
+    renderAttachmentList();
+    updateAuthMode();
+  } catch (error) {
+    notify(error.message, true);
+  }
+});
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (char) => ({
@@ -159,7 +287,7 @@ function renderEvidence(sources) {
 async function streamChat(question, onSources, onToken) {
   const response = await fetch("/api/chat", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
     body: JSON.stringify({
       question, model: $("#model-select").value, session_id: activeSession,
       source_ids: [...selectedSources], stream: true,
@@ -273,12 +401,12 @@ function sourceCard(source) {
   remove.title = "Remove source";
   remove.setAttribute("aria-label", `Remove ${source.title}`);
   remove.addEventListener("click", async () => {
-    if (!confirm(`Remove "${source.title}" and its indexed content?`)) return;
+    if (!confirm(`Remove "${source.title}" from your library?`)) return;
     try {
       await api(`/api/sources/${encodeURIComponent(source.id)}`, { method: "DELETE" });
       selectedSources.delete(source.id);
       await Promise.all([loadSources(), loadDashboard()]);
-      notify("Source removed.");
+      notify("Source removed from your library.");
     } catch (error) { notify(error.message, true); }
   });
   card.append(remove);
@@ -325,6 +453,8 @@ function makeSessionButton(session, compact = false) {
   row.className = compact ? "session-row compact" : "session-row";
   const button = document.createElement("button");
   button.className = "session-item";
+  button.dataset.sessionId = session.id;
+  button.classList.toggle("active", activeSession === session.id);
   button.textContent = session.title;
   button.title = session.title;
   button.addEventListener("click", () => openSession(session.id));
@@ -340,8 +470,10 @@ function makeSessionButton(session, compact = false) {
         await api(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
         if (activeSession === session.id) {
           activeSession = null;
+          currentAttachments = [];
           $("#messages").replaceChildren();
           $("#chat-empty").classList.remove("hidden");
+          renderAttachmentList();
           renderEvidence([]);
         }
         await Promise.all([loadSessions(), loadDashboard()]);
@@ -350,7 +482,7 @@ function makeSessionButton(session, compact = false) {
     });
     const date = document.createElement("span");
     date.className = "history-date";
-    date.textContent = formatDate(session.created_at);
+    date.textContent = formatDate(session.updated_at || session.created_at);
     row.append(date, remove);
   }
   return row;
@@ -383,6 +515,8 @@ async function openSession(sessionId) {
   try {
     const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
     activeSession = sessionId;
+    currentAttachments = data.attachments || [];
+    renderAttachmentList();
     $("#messages").replaceChildren();
     $("#chat-empty").classList.toggle("hidden", data.messages.length > 0);
     let latestSources = [];
@@ -392,6 +526,7 @@ async function openSession(sessionId) {
       if (sources.length) latestSources = sources;
     }
     renderEvidence(latestSources);
+    await loadSessions();
     navigate("chat");
   } catch (error) { notify(error.message, true); }
 }
@@ -443,18 +578,129 @@ function updateUploadProgress(filename, percent, status, error = false) {
   $("#upload-status").classList.toggle("progress-error", error);
 }
 
-async function monitorDocumentJob(jobId, filename) {
+async function monitorDocumentJob(jobId, filename, onProgress = null) {
   for (let attempt = 0; attempt < 1200; attempt += 1) {
     const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
     const status = job.status === "completed" ? "Indexed and ready"
       : job.status === "failed" ? job.error
         : `${job.stage[0].toUpperCase()}${job.stage.slice(1)} document…`;
-    updateUploadProgress(filename, job.progress, status, job.status === "failed");
+    if (onProgress) onProgress(job, status);
+    else updateUploadProgress(filename, job.progress, status, job.status === "failed");
     if (job.status === "completed") return true;
     if (job.status === "failed") return false;
     await new Promise((resolve) => setTimeout(resolve, 600));
   }
   throw new Error("Document processing is taking longer than expected. Check its status and try again.");
+}
+
+function renderAttachmentList() {
+  const list = $("#attachment-list");
+  list.replaceChildren();
+  for (const attachment of currentAttachments) {
+    const chip = document.createElement("div");
+    chip.className = "attachment-chip";
+    const label = document.createElement("span");
+    label.textContent = `✓ ${attachment.title}`;
+    label.title = attachment.title;
+    chip.append(label);
+    list.append(chip);
+  }
+  for (const file of pendingAttachments) {
+    const chip = document.createElement("div");
+    chip.className = "attachment-chip";
+    const label = document.createElement("span");
+    label.textContent = file.name;
+    label.title = file.name;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove ${file.name}`);
+    remove.addEventListener("click", () => {
+      pendingAttachments = pendingAttachments.filter((item) => item !== file);
+      renderAttachmentList();
+    });
+    chip.append(label, remove);
+    list.append(chip);
+  }
+  list.hidden = currentAttachments.length === 0 && pendingAttachments.length === 0;
+}
+
+function addPendingAttachments(files) {
+  const supported = new Set(["pdf", "docx", "txt"]);
+  const maxBytes = 20 * 1024 * 1024;
+  for (const file of files) {
+    const extension = file.name.toLowerCase().split(".").pop();
+    if (!supported.has(extension)) {
+      notify(`${file.name}: choose a PDF, DOCX, or TXT document.`, true);
+      continue;
+    }
+    if (!file.size || file.size > maxBytes) {
+      notify(`${file.name}: choose a non-empty document smaller than 20 MB.`, true);
+      continue;
+    }
+    if (pendingAttachments.length + currentAttachments.length >= 10) {
+      notify("A conversation can have at most 10 attached documents.", true);
+      break;
+    }
+    if (pendingAttachments.some((item) => item.name === file.name && item.size === file.size)) {
+      continue;
+    }
+    pendingAttachments.push(file);
+  }
+  renderAttachmentList();
+}
+
+async function uploadChatAttachment(file, sessionId) {
+  const result = await new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("session_id", sessionId);
+    request.open("POST", "/api/documents");
+    request.setRequestHeader("X-CSRF-Token", csrfToken);
+    request.upload.addEventListener("progress", (event) => {
+      if (event.lengthComputable) {
+        const percent = Math.round((event.loaded / event.total) * 100);
+        $("#attachment-status").textContent = `Uploading ${file.name} · ${percent}%`;
+      }
+    });
+    request.addEventListener("load", () => {
+      let data = {};
+      try { data = JSON.parse(request.responseText); }
+      catch { reject(new Error(`Upload failed (${request.status}).`)); return; }
+      if (request.status < 200 || request.status >= 300) {
+        reject(new Error(data.error || `Upload failed (${request.status}).`));
+        return;
+      }
+      resolve(data);
+    });
+    request.addEventListener("error", () => reject(new Error("The attachment upload could not reach ResearchAI.")));
+    request.addEventListener("timeout", () => reject(new Error("The attachment upload timed out.")));
+    request.timeout = 120000;
+    request.send(formData);
+  });
+
+  if (result.job_id) {
+    for (let attempt = 0; attempt < 1200; attempt += 1) {
+      const job = await api(`/api/jobs/${encodeURIComponent(result.job_id)}`);
+      $("#attachment-status").textContent = job.status === "completed"
+        ? `${file.name} · Indexed and ready`
+        : job.status === "failed"
+          ? `${file.name} · ${job.error}`
+          : `${file.name} · ${job.stage} · ${job.progress}%`;
+      $("#attachment-status").classList.toggle("progress-error", job.status === "failed");
+      if (job.status === "failed") throw new Error(job.error || "Document processing failed.");
+      if (job.status === "completed") break;
+      if (attempt === 1199) throw new Error("Document processing is taking longer than expected.");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+  } else {
+    $("#attachment-status").textContent = `${file.name} · Already indexed; attached to this conversation`;
+  }
+
+  currentAttachments.push({ id: result.source_id, title: file.name });
+  pendingAttachments = pendingAttachments.filter((item) => item !== file);
+  renderAttachmentList();
 }
 
 async function resumeActiveDocumentJob() {
@@ -494,6 +740,7 @@ async function uploadDocument(file) {
       const formData = new FormData();
       formData.append("file", file);
       request.open("POST", "/api/documents");
+      request.setRequestHeader("X-CSRF-Token", csrfToken);
       request.upload.addEventListener("progress", (event) => {
         if (event.lengthComputable) {
           const progress = Math.round((event.loaded / event.total) * 100);
@@ -515,6 +762,12 @@ async function uploadDocument(file) {
       request.timeout = 120000;
       request.send(formData);
     });
+    if (!job.job_id) {
+      await Promise.all([loadSources(), loadDashboard()]);
+      updateUploadProgress(file.name, 100, "Already indexed; added to your library.");
+      notify("This document was already indexed and is ready.");
+      return;
+    }
     updateUploadProgress(file.name, 2, "Upload complete. Preparing document…");
     const completed = await monitorDocumentJob(job.job_id, job.filename);
     if (completed) {
@@ -582,12 +835,42 @@ async function addSource(url) {
 }
 
 async function sendQuestion(question) {
-  if (!question.trim()) return;
+  const cleanedQuestion = question.trim();
+  if (!cleanedQuestion) return;
+  if (uploadInProgress) {
+    notify("Wait for document processing to finish.", true);
+    return;
+  }
+  if (pendingAttachments.length) {
+    const files = [...pendingAttachments];
+    uploadInProgress = true;
+    $("#send-button").disabled = true;
+    $("#attach-button").disabled = true;
+    try {
+      if (!activeSession) {
+        const created = await api("/api/sessions", { method: "POST", body: "{}" });
+        activeSession = created.id;
+      }
+      for (const file of files) {
+        await uploadChatAttachment(file, activeSession);
+      }
+      await Promise.all([loadSources(), loadDashboard(), loadSessions()]);
+    } catch (error) {
+      $("#attachment-status").textContent = error.message;
+      $("#attachment-status").classList.add("progress-error");
+      notify(error.message, true);
+      return;
+    } finally {
+      uploadInProgress = false;
+      $("#send-button").disabled = false;
+      $("#attach-button").disabled = false;
+    }
+  }
   navigate("chat");
   $("#chat-empty").classList.add("hidden");
   $("#question-input").value = "";
   $("#question-input").style.height = "auto";
-  addMessage("user", question);
+  addMessage("user", cleanedQuestion);
   const typing = document.createElement("article");
   typing.className = "message assistant";
   typing.innerHTML = '<div class="message-avatar">R</div><div class="message-body"><div class="message-role">ResearchAI</div><div class="typing" aria-label="ResearchAI is thinking"><i></i><i></i><i></i></div></div>';
@@ -598,7 +881,7 @@ async function sendQuestion(question) {
   let answerText = "";
   try {
     const data = await streamChat(
-      question,
+      cleanedQuestion,
       (sources) => {
         responseSources = sources;
         renderEvidence(sources);
@@ -629,7 +912,11 @@ async function sendQuestion(question) {
     typing.remove();
     addMessage("assistant", error.message);
     notify(error.message, true);
-  } finally { $("#send-button").disabled = false; }
+  } finally {
+    $("#send-button").disabled = false;
+    $("#attachment-status").textContent = "";
+    $("#attachment-status").classList.remove("progress-error");
+  }
 }
 
 async function startNewSession() {
@@ -639,6 +926,10 @@ async function startNewSession() {
     $("#messages").replaceChildren();
     $("#chat-empty").classList.remove("hidden");
     $("#question-input").value = "";
+    pendingAttachments = [];
+    currentAttachments = [];
+    renderAttachmentList();
+    $("#attachment-status").textContent = "";
     renderEvidence([]);
     await Promise.all([loadSessions(), loadDashboard()]);
     navigate("chat");
@@ -702,6 +993,11 @@ $("#browse-files").addEventListener("click", (event) => {
 $("#file-input").addEventListener("change", (event) => {
   if (event.target.files?.[0]) uploadDocument(event.target.files[0]);
 });
+$("#attach-button").addEventListener("click", () => $("#attachment-input").click());
+$("#attachment-input").addEventListener("change", (event) => {
+  addPendingAttachments([...event.target.files]);
+  event.target.value = "";
+});
 $("#upload-dropzone").addEventListener("click", (event) => {
   if (event.target.id !== "browse-files") $("#file-input").click();
 });
@@ -758,8 +1054,10 @@ $("#clear-conversation").addEventListener("click", async () => {
   try {
     await api(`/api/sessions/${encodeURIComponent(activeSession)}`, { method: "DELETE" });
     activeSession = null;
+    currentAttachments = [];
     $("#messages").replaceChildren();
     $("#chat-empty").classList.remove("hidden");
+    renderAttachmentList();
     renderEvidence([]);
     await Promise.all([loadSessions(), loadDashboard()]);
     notify("Conversation cleared.");
@@ -772,6 +1070,4 @@ if (savedModel && [...$("#model-select").options].some((option) => option.value 
   $("#model-select").value = savedModel;
 }
 
-Promise.all([loadSources(), loadSessions(), loadDashboard(), loadHealth(), resumeActiveDocumentJob()]).catch((error) => {
-  notify(error.message, true);
-});
+initializeAuthentication();
