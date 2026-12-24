@@ -14,7 +14,6 @@ let toastTimer;
 let allSources = [];
 let uploadInProgress = false;
 let csrfToken = "";
-let currentUser = null;
 let authMode = "login";
 let pendingAttachments = [];
 let currentAttachments = [];
@@ -61,7 +60,6 @@ function updateAuthMode() {
 
 async function showWorkspace(user) {
   clearUserWorkspaceState();
-  currentUser = user;
   $("#user-name").textContent = user.username;
   $("#auth-screen").hidden = true;
   $("#app-shell").hidden = false;
@@ -146,7 +144,6 @@ $("#logout-button").addEventListener("click", async () => {
   try {
     const result = await api("/api/auth/logout", { method: "POST", body: "{}" });
     csrfToken = result.csrf_token;
-    currentUser = null;
     clearUserWorkspaceState();
     $("#app-shell").hidden = true;
     $("#auth-screen").hidden = false;

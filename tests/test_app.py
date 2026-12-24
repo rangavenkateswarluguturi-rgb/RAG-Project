@@ -431,7 +431,7 @@ class ApiTests(unittest.TestCase):
     def test_authentication_csrf_and_legacy_data_isolation(self):
         anonymous = app.test_client()
         self.assertEqual(anonymous.get("/api/sources").status_code, 401)
-        csrf = anonymous.get("/api/auth/me").json["csrf_token"]
+        anonymous.get("/api/auth/me")
         missing_csrf = anonymous.post(
             "/api/auth/register",
             json={"username": "no_csrf_user", "password": "research-test-password"},
